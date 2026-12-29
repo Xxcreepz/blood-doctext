@@ -1,5 +1,7 @@
 # doctext
 
+[![BloodPkg](https://bloodpkg.org/badge/xxcreepz/blood-doctext.svg)](https://bloodpkg.org/pkg/xxcreepz/blood-doctext/)
+
 Plain text from documents, in pure [Blood](https://github.com/anomalyco/blood). No C, no FFI and no `needs`: bytes in, text out.
 
 | Format | Call | What you get |
