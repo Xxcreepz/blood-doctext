@@ -1,0 +1,35 @@
+namespace doctext.tool.hammer
+
+/// Damages real files for a while and reads them: `hammer SECONDS SEED FILE...`. A trap stops it with the last seed printed.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 3 { return 2 }
+        let docs: Vec<Vec<u8>> = []
+        for i in 2..a.len() {
+            let d = std.sys.Fs.read(a[i])?
+            if d.len() < 700_000 { docs.push(d) }
+        }
+        let end = std.perf.now_ns() + (std.num.parse_u64(a[0]) ?? 10) * 1_000_000_000
+        let seed = (std.num.parse_u64(a[1]) ?? 1) * 1_000_000_000
+        let n: u64 = 0
+        let worst: u64 = 0
+        while std.perf.now_ns() < end {
+            n += 1
+            let r = std.rand.seeded(seed + n)
+            let d = docs[r.below(docs.len())].clone()
+            for _k in 0..1 + r.below(30) {
+                if d.is_empty() { break }
+                let at = r.below(d.len())
+                match r.below(4) { 0 => d[at] = r.below(256).to_u8(), 1 => d[at] = d[at] ^ 1u8 << r.below(8).to_u8(), 2 => { if r.below(8) == 0 { d.truncate(at) } }, _ => { let b = std.bytes.of_str(["<<", ">>", "[", "(", "9999999999", " R", "stream", "/Kids", "-1", "<"][r.below(10)])
+                    for k in 0..b.len() { if at + k < d.len() { d[at + k] = b[k] } } } }
+            }
+            std.sys.write_text("${a[1]}.seed", "${seed + n}")?
+            let t = std.perf.now_ns()
+            let _ = doctext.text(d, doctext.Limits { max_text: 300_000, max_pages: 60 }) ?? ""
+            worst = std.num.max<u64>(worst, std.perf.now_ns() - t)
+        }
+        std.sys.Stdio.write_out("seed ${a[1]}: $n files, slowest ${worst / 1_000_000} ms\n")?
+        0
+    }
+}

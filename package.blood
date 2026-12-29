@@ -1,0 +1,6 @@
+/// Plain text from documents: PDF, Word, Excel, PowerPoint, OpenDocument, RTF and HTML. Pure Blood, no C.
+Package {
+    name: "doctext"
+    version: "0.1.0"
+    deps: [Dep { name: "zip", source: .Blood }]
+}

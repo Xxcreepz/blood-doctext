@@ -1,0 +1,808 @@
+namespace doctext
+
+/// A value inside the document: `bufs[buf][a..b]`. `bufs[0]` is the file and the rest are object streams. Empty means absent.
+@derive(Copy) priv struct Value { buf: u64, a: u64, b: u64 }
+
+priv const NOTHING: Value = Value { buf: 0, a: 0, b: 0 }
+
+priv struct Document { bufs: Vec<Vec<u8>>, objects: Map<u64, Value>, numbers: Vec<u64>, root: Value, locked: bool, max_part: u64 }
+
+@inline
+priv fn is_delimiter(c: u8) -> bool { c <= 32 || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%' }
+
+/// Skips blanks and comments.
+priv fn blanks(s: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end {
+        if s[i] <= 32 { i += 1 } else if s[i] == '%' { while i < end && s[i] != 10 && s[i] != 13 { i += 1 } } else { break }
+    }
+    i
+}
+
+/// End of the value at `at`: a dictionary, array, string, name, number, keyword or `n g R`.
+priv fn value_end(s: [u8], at: u64, end: u64) -> u64 {
+    let i = blanks(s, at, end)
+    let depth: u64 = 0
+    while i < end {
+        i = blanks(s, i, end)
+        if i >= end { return end }
+        let c = s[i]
+        if c == '(' {
+            let k: u64 = 0
+            while i < end {
+                if s[i] == '\\' { i += 1 } else if s[i] == '(' { k += 1 } else if s[i] == ')' { k -= 1 }
+                i += 1
+                if k == 0 { break }
+            }
+        } else if c == '<' && i + 1 < end && s[i + 1] == '<' {
+            depth += 1
+            i += 2
+        } else if c == '>' && i + 1 < end && s[i + 1] == '>' {
+            if depth > 0 { depth -= 1 }
+            i += 2
+        } else if c == '<' {
+            while i < end && s[i] != '>' { i += 1 }
+            i += 1
+        } else if c == '[' {
+            depth += 1
+            i += 1
+        } else if c == ']' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+        } else {
+            let a = i
+            i += 1
+            while i < end && !is_delimiter(s[i]) { i += 1 }
+            if depth == 0 && is_digit(s[a]) {
+                let b = blanks(s, i, end)
+                let e = b
+                while e < end && is_digit(s[e]) { e += 1 }
+                if e > b {
+                    let r = blanks(s, e, end)
+                    if r < end && s[r] == 'R' && (r + 1 >= end || is_delimiter(s[r + 1])) { i = r + 1 }
+                }
+            }
+        }
+        if depth == 0 { break }
+    }
+    std.num.min<u64>(i, end)
+}
+
+priv fn number_at(s: [u8], a: u64, b: u64) -> Option<f64> {
+    let i = a
+    let minus = false
+    while i < b && (s[i] == '-' || s[i] == '+') {
+        if s[i] == '-' { minus = true }
+        i += 1
+    }
+    let v: f64 = 0.0
+    let any = false
+    while i < b && is_digit(s[i]) {
+        v = v * 10.0 + (s[i] - 48).to_f64()
+        any = true
+        i += 1
+    }
+    if i < b && s[i] == '.' {
+        i += 1
+        let k: f64 = 0.1
+        while i < b && is_digit(s[i]) {
+            v += (s[i] - 48).to_f64() * k
+            k *= 0.1
+            any = true
+            i += 1
+        }
+    }
+    if !any || v > 1.0e12 { .None } else { .Some(if minus { 0.0 - v } else { v }) }
+}
+
+priv fn Document.value(d: Document, buf: u64, at: u64, end: u64) -> Value {
+    let s = d.bufs[buf].view_of()
+    let a = blanks(s, at, end)
+    Value { buf, a, b: value_end(s, a, end) }
+}
+
+/// The object number of `n g R`.
+priv fn Document.reference(d: Document, v: Value) -> Option<u64> {
+    let s = d.bufs[v.buf].view_of()
+    if v.b <= v.a || s[v.b - 1] != 'R' || !is_digit(s[v.a]) { return .None }
+    let n: u64 = 0
+    let i = v.a
+    while i < v.b && is_digit(s[i]) && n < 100_000_000 {
+        n = n * 10 + (s[i] - 48).to_u64()
+        i += 1
+    }
+    .Some(n)
+}
+
+/// Follows references.
+priv fn Document.resolve(d: Document, v0: Value) -> Value {
+    let v = v0
+    for _k in 0..8u64 {
+        let .Some(n) = d.reference(v) else { return v }
+        v = d.objects.lookup(n) ?? NOTHING
+    }
+    NOTHING
+}
+
+/// A dictionary entry as written, without following a reference.
+priv fn Document.raw(d: Document, v: Value, key: str) -> Value {
+    let s = d.bufs[v.buf].view_of()
+    let i = blanks(s, v.a, v.b)
+    if i + 2 > v.b || s[i] != '<' || s[i + 1] != '<' { return NOTHING }
+    i += 2
+    while true {
+        i = blanks(s, i, v.b)
+        if i >= v.b || s[i] != '/' { return NOTHING }
+        let a = i + 1
+        i = a
+        while i < v.b && !is_delimiter(s[i]) { i += 1 }
+        let x = d.value(v.buf, i, v.b)
+        if i - a == key.len() && same_at(s, a, i, key) { return x }
+        if x.b <= a { return NOTHING }
+        i = x.b
+    }
+    NOTHING
+}
+
+priv fn Document.get(d: Document, v: Value, key: str) -> Value { d.resolve(d.raw(v, key)) }
+
+priv fn Document.is(d: Document, v: Value, text: str) -> bool { v.b - v.a == text.len() && same_at(d.bufs[v.buf].view_of(), v.a, v.b, text) }
+
+priv fn Document.number(d: Document, v: Value, or: f64) -> f64 { number_at(d.bufs[v.buf].view_of(), v.a, v.b) ?? or }
+
+/// Values of an array, unresolved.
+priv fn Document.items(d: Document, v: Value) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let s = d.bufs[v.buf].view_of()
+    if v.a >= v.b || s[v.a] != '[' { return out }
+    let i = v.a + 1
+    while out.len() < 100_000 {
+        i = blanks(s, i, v.b)
+        if i >= v.b || s[i] == ']' { break }
+        let x = d.value(v.buf, i, v.b)
+        if x.b <= i { break }
+        out.push(x)
+        i = x.b
+    }
+    out
+}
+
+priv fn ascii85(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let v: u64 = 0
+    let k: u64 = 0
+    for c in s {
+        if c <= 32 { continue }
+        if c == '~' { break }
+        if c == 'z' && k == 0 {
+            for _i in 0..4u64 { out.push(0) }
+            continue
+        }
+        if c < '!' || c > 'u' { continue }
+        v = v * 85 + (c - 33).to_u64()
+        k += 1
+        if k == 5 {
+            for i in 0..4u64 { out.push((v >> (24 - 8 * i) & 255).to_u8()) }
+            v = 0
+            k = 0
+        }
+    }
+    if k > 1 {
+        for _i in k..5u64 { v = v * 85 + 84 }
+        for i in 0..k - 1 { out.push((v >> (24 - 8 * i) & 255).to_u8()) }
+    }
+    out
+}
+
+/// Decoded bytes of a stream object. Streams with image filters give nothing.
+priv fn Document.stream(d: Document, v: Value) -> Option<Vec<u8>> {
+    let s = d.bufs[v.buf].view_of()
+    if v.a >= v.b { return .None }
+    let i = blanks(s, value_end(s, v.a, v.b), v.b)
+    if !same_at(s, i, v.b, "stream") { return .None }
+    i += 6
+    if i < v.b && s[i] == 13 { i += 1 }
+    if i < v.b && s[i] == 10 { i += 1 }
+    let room = v.b - i
+    let n = room
+    let l = d.number(d.get(v, "Length"), -1.0)
+    if l >= 0.0 && l <= room.to_f64() { n = l.to_u64() } else {
+        // no usable length: up to the last `endstream`
+        let k = room
+        while k >= 9 {
+            if same_at(s, i + k - 9, v.b, "endstream") {
+                n = k - 9
+                break
+            }
+            k -= 1
+        }
+    }
+    let data = s[i..i + n].to_vec()
+    let f = d.get(v, "Filter")
+    let fs: Vec<Value> = if f.b > f.a && d.bufs[f.buf][f.a] == '[' { d.items(f) } else { [] }
+    if f.b > f.a && d.bufs[f.buf][f.a] != '[' { fs.push(f) }
+    for x0 in fs {
+        let x = d.resolve(x0)
+        if d.is(x, "/FlateDecode") || d.is(x, "/Fl") {
+            if data.len() < 3 { return .None }
+            let out: Vec<u8> = []
+            let o = std.compress.deflate.Options.default()
+            o.max_out = d.max_part
+            // a damaged tail still leaves the text before it
+            let _ = try { std.compress.deflate.inflate_into(data[2..data.len()], o, mut out)? } catch { _ => 0 }
+            if out.is_empty() { return .None }
+            data = out
+        } else if d.is(x, "/ASCII85Decode") || d.is(x, "/A85") { data = ascii85(data) } else { return .None }
+    }
+    let p = d.get(v, "DecodeParms")
+    if d.number(d.get(p, "Predictor"), 1.0) >= 10.0 {
+        let c = std.num.clamp(d.number(d.get(p, "Columns"), 1.0), 1.0, 100_000.0).to_u64()
+        let out: Vec<u8> = Vec.with_capacity(data.len())
+        let r: u64 = 0
+        while r + c < data.len() {
+            let k = data[r]
+            for j in 0..c {
+                let x = data[r + 1 + j]
+                let up: u8 = if out.len() >= c { out[out.len() - c] } else { 0 }
+                let left: u8 = if j > 0 { out[out.len() - 1] } else { 0 }
+                out.push(match k { 1 => x.wrapping_add(left), 2 => x.wrapping_add(up), 3 => x.wrapping_add(((up.to_u32() + left.to_u32()) / 2).to_u8()), _ => x })
+            }
+            r += c + 1
+        }
+        data = out
+    }
+    .Some(data)
+}
+
+/// Finds every `n g obj` by scanning, so a broken cross-reference table does not matter. The last one with a number wins.
+priv fn scan(data: [u8], max_part: u64) -> Document {
+    let d = Document { bufs: [data.to_vec()], objects: Map.new<u64, Value>(), numbers: [], root: NOTHING, locked: false, max_part }
+    let n = data.len()
+    let i: u64 = 0
+    while i + 3 < n {
+        let c = data[i]
+        if c == 't' && same_at(data, i, n, "trailer") {
+            let t = d.value(0, i + 7, n)
+            let r = d.raw(t, "Root")
+            if r.b > r.a { d.root = r }
+            let e = d.raw(t, "Encrypt")
+            if e.b > e.a { d.locked = true }
+            i += 7
+            continue
+        }
+        if c != 'o' || data[i + 1] != 'b' || data[i + 2] != 'j' || i < 4 || data[i - 1] == 'd' {
+            i += 1
+            continue
+        }
+        // backwards: blanks, generation, blanks, number
+        let k = i
+        while k > 0 && data[k - 1] <= 32 { k -= 1 }
+        let g = k
+        while k > 0 && is_digit(data[k - 1]) { k -= 1 }
+        let h = k
+        while k > 0 && data[k - 1] <= 32 { k -= 1 }
+        let e = k
+        while k > 0 && is_digit(data[k - 1]) { k -= 1 }
+        if g == h || h == e || e == k || e - k > 9 {
+            i += 1
+            continue
+        }
+        let num: u64 = 0
+        for q in k..e { num = num * 10 + (data[q] - 48).to_u64() }
+        let v = d.value(0, i + 3, n)
+        let z = blanks(data, v.b, n)
+        if same_at(data, z, n, "stream") {
+            // a trusted length also skips the picture data without scanning it
+            let l = number_at(data, d.raw(v, "Length").a, d.raw(v, "Length").b) ?? -1.0
+            let from = z + 6
+            if d.reference(d.raw(v, "Length")) is .None && l > 0.0 && l < (n - z).to_f64() { from = std.num.min<u64>(z + 6 + l.to_u64(), n) }
+            let e2 = std.bytes.find(data, from, n, std.bytes.of_str("endstream"))
+            if e2 >= n && from > z + 6 { e2 = std.bytes.find(data, z + 6, n, std.bytes.of_str("endstream")) }
+            v.b = std.num.min<u64>(e2 + 9, n)
+        }
+        if d.objects.lookup(num) is .None { d.numbers.push(num) }
+        d.objects.insert(num, v)
+        i = std.num.max<u64>(v.b, i + 3)
+    }
+    let first = d.numbers.clone()
+    for q in first {
+        let v = d.objects.lookup(q) ?? NOTHING
+        let t = d.raw(v, "Type")
+        if d.is(t, "/XRef") {
+            let r = d.raw(v, "Root")
+            if r.b > r.a { d.root = r }
+            let e = d.raw(v, "Encrypt")
+            if e.b > e.a { d.locked = true }
+        }
+        if !d.is(t, "/ObjStm") || d.bufs.len() > 4000 { continue }
+        let count = d.number(d.get(v, "N"), 0.0)
+        let base = d.number(d.get(v, "First"), 0.0)
+        let .Some(b) = d.stream(v) else { continue }
+        if count < 0.0 || base < 0.0 || base > b.len().to_f64() { continue }
+        let end = b.len()
+        let buf = d.bufs.len()
+        d.bufs.push(b)
+        let at: u64 = 0
+        for _k in 0..std.num.min<f64>(count, 200_000.0).to_u64() {
+            let pair: [u64; 2] = [0, 0]
+            let ok = true
+            for j in 0..2u64 {
+                let s = d.bufs[buf].view_of()
+                at = blanks(s, at, end)
+                if at >= end || !is_digit(s[at]) {
+                    ok = false
+                    break
+                }
+                while at < end && is_digit(s[at]) {
+                    if pair[j] < 100_000_000 { pair[j] = pair[j] * 10 + (s[at] - 48).to_u64() }
+                    at += 1
+                }
+            }
+            if !ok { break }
+            let from = base.to_u64() + pair[1]
+            if from >= end || d.objects.lookup(pair[0]) is .Some(_) { continue }
+            d.numbers.push(pair[0])
+            d.objects.insert(pair[0], d.value(buf, from, end))
+        }
+    }
+    d
+}
+
+// ---------- fonts ----------
+
+priv const MAC_ROMAN: [u16; 128] = [196, 197, 199, 201, 209, 214, 220, 225, 224, 226, 228, 227, 229, 231, 233, 232, 234, 235, 237, 236, 238, 239, 241, 243, 242, 244, 246, 245, 250, 249, 251, 252, 8224, 176, 162, 163, 167, 8226, 182, 223, 174, 169, 8482, 180, 168, 8800, 198, 216, 8734, 177, 8804, 8805, 165, 181, 8706, 8721, 8719, 960, 8747, 170, 186, 937, 230, 248, 191, 161, 172, 8730, 402, 8776, 8710, 171, 187, 8230, 160, 192, 195, 213, 338, 339, 8211, 8212, 8220, 8221, 8216, 8217, 247, 9674, 255, 376, 8260, 8364, 8249, 8250, 64257, 64258, 8225, 183, 8218, 8222, 8240, 194, 202, 193, 203, 200, 205, 206, 207, 204, 211, 212, 63743, 210, 218, 219, 217, 305, 710, 732, 175, 728, 729, 730, 184, 733, 731, 711]
+/// Adobe StandardEncoding from 0xA0.
+priv const STANDARD: [u16; 96] = [0, 161, 162, 163, 8260, 165, 402, 167, 164, 39, 8220, 171, 8249, 8250, 64257, 64258, 0, 8211, 8224, 8225, 183, 0, 182, 8226, 8218, 8222, 8221, 187, 8230, 8240, 0, 191, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8212, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 198, 0, 170, 0, 0, 0, 0, 321, 216, 338, 186, 0, 0, 0, 0, 0, 230, 0, 0, 0, 305, 0, 0, 322, 248, 339, 223, 0, 0, 0, 0]
+/// Advance widths of the standard fonts from space to tilde: files that use them carry none.
+priv const TIMES: [u16; 95] = [250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667, 722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722, 556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500, 278, 778, 500, 500, 500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541]
+priv const HELVETICA: [u16; 95] = [278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584]
+
+priv fn glyph(name: str) -> u32 {
+    if name.len() == 1 && is_alpha(name.byte(0)) { return name.byte(0).to_u32() }
+    if name.len() >= 7 && name.starts_with("uni") {
+        let v: u32 = 0
+        for i in 3..7u64 {
+            let .Some(h) = hex_value(name.byte(i)) else { return 0 }
+            v = v * 16 + h
+        }
+        return v
+    }
+    match name { "space" => 32, "exclam" => 33, "quotedbl" => 34, "numbersign" => 35, "dollar" => 36, "percent" => 37, "ampersand" => 38, "quotesingle" => 39, "parenleft" => 40, "parenright" => 41, "asterisk" => 42, "plus" => 43, "comma" => 44, "hyphen" => 45, "period" => 46, "slash" => 47, "zero" => 48, "one" => 49, "two" => 50, "three" => 51, "four" => 52, "five" => 53, "six" => 54, "seven" => 55, "eight" => 56, "nine" => 57, "colon" => 58, "semicolon" => 59, "less" => 60, "equal" => 61, "greater" => 62, "question" => 63, "at" => 64, "bracketleft" => 91, "backslash" => 92, "bracketright" => 93, "underscore" => 95, "braceleft" => 123, "bar" => 124, "braceright" => 125, "aacute" => 225, "eacute" => 233, "iacute" => 237, "oacute" => 243, "uacute" => 250, "ntilde" => 241, "Aacute" => 193, "Eacute" => 201, "Iacute" => 205, "Oacute" => 211, "Uacute" => 218, "Ntilde" => 209, "udieresis" => 252, "questiondown" => 191, "exclamdown" => 161, "endash" => 8211, "emdash" => 8212, "bullet" => 8226, "ellipsis" => 8230, "quoteright" => 8217, "quoteleft" => 8216, "quotedblleft" => 8220, "quotedblright" => 8221, "guillemotleft" => 171, "guillemotright" => 187, "fi" => 0xFB01, "fl" => 0xFB02, "ff" => 0xFB00, "ffi" => 0xFB03, "Euro" => 8364, "minus" => 8722, "registered" => 174, "copyright" => 169, "trademark" => 8482, "asciitilde" => 126, "asciicircum" => 94, "grave" => 96, "quotesinglbase" => 8218, "quotedblbase" => 8222, "guilsinglleft" => 8249, "guilsinglright" => 8250, "periodcentered" => 183, "middot" => 183, "nbspace" => 32, "sfthyphen" => 45, "multiply" => 215, "plusminus" => 177, "section" => 167, "germandbls" => 223, "adieresis" => 228, "odieresis" => 246, "Ccedilla" => 199, "sterling" => 163, "onehalf" => 189, "dagger" => 8224, "degree" => 176, "ordfeminine" => 170, "ordmasculine" => 186, "dotlessi" => 305, "ccedilla" => 231, "agrave" => 224, "egrave" => 232, "atilde" => 227, "otilde" => 245, "acircumflex" => 226, "ecircumflex" => 234, "ocircumflex" => 244, _ => 0 }
+}
+
+/// Codes `a..=b` give `u`, `u + 1`…, or `texts[u]` when one code stands for several letters.
+@derive(Copy) priv struct Mapped { a: u32, b: u32, u: u32, text: bool }
+
+priv struct Font {
+    at: Value, wide: bool, known: bool, map: Vec<Mapped>, texts: Vec<str>, simple: Vec<u32>,
+    width: Vec<f32>, cid: Map<u64, f32>, default_width: f32, one: Vec<bool>, has_one: bool,
+}
+
+/// Reads a `<hex>` string; moves `at` past it.
+priv fn hex_string(s: [u8], mut at: u64, mut out: Vec<u8>) -> bool {
+    out.clear()
+    at = blanks(s, at, s.len())
+    if at >= s.len() || s[at] != '<' { return false }
+    at += 1
+    let half: Option<u32> = .None
+    while at < s.len() && s[at] != '>' {
+        if hex_value(s[at]) is .Some(h) { if half is .Some(x) {
+            out.push((x * 16 + h).to_u8())
+            half = .None
+        } else { half = .Some(h) } }
+        at += 1
+    }
+    if at < s.len() { at += 1 }
+    true
+}
+
+priv fn code_of(b: Vec<u8>) -> u32 {
+    let v: u32 = 0
+    for i in 0..std.num.min<u64>(b.len(), 4) { v = v << 8 | b[i].to_u32() }
+    v
+}
+
+priv fn Font.add(mut f: Font, a: u32, b: u32, u: Vec<u8>) {
+    if f.map.len() > 200_000 || b < a { return }
+    if u.len() <= 2 {
+        f.map.push(Mapped { a, b, u: code_of(u), text: false })
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    let high: u32 = 0
+    for i in 0..u.len() / 2 {
+        let c = u[2 * i].to_u32() << 8 | u[2 * i + 1].to_u32()
+        if c >= 0xD800 && c < 0xDC00 { high = c } else {
+            if c >= 0xDC00 && c < 0xE000 && high != 0 { c = 0x10000 + ((high - 0xD800) << 10) + (c - 0xDC00) }
+            high = 0
+            push_code(mut out, c)
+        }
+    }
+    f.texts.push(std.text.from_utf8_lossy(out.view_of()))
+    f.map.push(Mapped { a, b: a, u: (f.texts.len() - 1).to_u32(), text: true })
+}
+
+/// Reads a ToUnicode table.
+priv fn Font.read_map(mut f: Font, s: [u8]) {
+    let at: u64 = 0
+    let x: Vec<u8> = []
+    let y: Vec<u8> = []
+    let u: Vec<u8> = []
+    while at < s.len() {
+        at = blanks(s, at, s.len())
+        if at >= s.len() { break }
+        let a = at
+        if is_delimiter(s[at]) {
+            at = std.num.max<u64>(value_end(s, at, s.len()), a + 1)
+            continue
+        }
+        while at < s.len() && !is_delimiter(s[at]) { at += 1 }
+        let word = Run { a, b: at }
+        if is(s, word, "begincodespacerange") {
+            while hex_string(s, mut at, mut x) && hex_string(s, mut at, mut y) { if x.len() == 1 && y.len() == 1 {
+                f.has_one = true
+                for i in x[0].to_u64()..=y[0].to_u64() { f.one[i] = true }
+            } }
+        } else if is(s, word, "beginbfchar") { while hex_string(s, mut at, mut x) && hex_string(s, mut at, mut u) { f.add(code_of(x), code_of(x), u) } } else if is(s, word, "beginbfrange") {
+            while hex_string(s, mut at, mut x) && hex_string(s, mut at, mut y) {
+                let i = code_of(x)
+                let j = code_of(y)
+                at = blanks(s, at, s.len())
+                if at < s.len() && s[at] == '[' {
+                    at += 1
+                    while hex_string(s, mut at, mut u) {
+                        if i <= j { f.add(i, i, u) }
+                        i = i.wrapping_add(1)
+                    }
+                    at = blanks(s, at, s.len())
+                    if at < s.len() && s[at] == ']' { at += 1 }
+                } else if hex_string(s, mut at, mut u) { if j >= i && j - i < 65536 { f.add(i, j, u) } } else { break }
+            }
+        }
+    }
+    f.map.sort_by { p, q => if p.a < q.a { std.Ordering.Less } else if p.a > q.a { std.Ordering.Greater } else { std.Ordering.Equal } }
+}
+
+priv fn load_font(d: Document, v: Value) -> Font {
+    let f = Font { at: v, wide: d.is(d.get(v, "Subtype"), "/Type0"), known: false, map: [], texts: [], simple: [], width: Vec.filled<f32>(256, 500.0), cid: Map.new<u64, f32>(), default_width: 1000.0, one: Vec.filled<bool>(256, false), has_one: false }
+    f.known = !f.wide
+    for i in 0..256u64 { f.simple.push(cp1252(i.to_u8())) }
+    let e = d.get(v, "Encoding")
+    let base = if e.b > e.a && d.bufs[e.buf][e.a] == '/' { e } else { d.get(e, "BaseEncoding") }
+    if d.is(base, "/MacRomanEncoding") { for i in 128..256u64 { f.simple[i] = MAC_ROMAN[i - 128].to_u32() } } else if base.b == base.a && d.is(d.get(v, "Subtype"), "/Type1") {
+        for i in 128..256u64 { f.simple[i] = if i < 160 { 0 } else { STANDARD[i - 160].to_u32() } }
+        // where groff puts its ligatures
+        for i in 0..5u64 { f.simple[139 + i] = 0xFB00 + i.to_u32() }
+        f.simple[39] = 0x2019
+        f.simple[96] = 0x2018
+    }
+    let c: u64 = 0
+    for x in d.items(d.get(e, "Differences")) {
+        let s = d.bufs[x.buf].view_of()
+        if is_digit(s[x.a]) { c = std.num.min<f64>(d.number(x, 0.0), 256.0).to_u64() } else if s[x.a] == '/' && c < 256 {
+            f.simple[c] = glyph(std.text.from_utf8_lossy(s[x.a + 1..x.b]))
+            c += 1
+        }
+    }
+    if !f.wide {
+        let ws = d.items(d.get(v, "Widths"))
+        if ws.is_empty() {
+            let n = d.get(v, "BaseFont")
+            let name = std.text.from_utf8_lossy(d.bufs[n.buf][n.a..n.b])
+            for i in 0..256u64 {
+                f.width[i] = if name.contains("Courier") { 600.0 } else if i < 32 || i > 126 { 500.0 } else if name.contains("Helvetica") || name.contains("Arial") { HELVETICA[i - 32].to_f32() } else { TIMES[i - 32].to_f32() }
+            }
+        }
+        let k = d.number(d.get(v, "FirstChar"), 0.0)
+        for w in ws {
+            if k >= 0.0 && k < 256.0 { f.width[k.to_u64()] = d.number(d.resolve(w), 500.0).to_f32() }
+            k += 1.0
+        }
+    } else {
+        let ds = d.items(d.get(v, "DescendantFonts"))
+        let q = if ds.is_empty() { NOTHING } else { d.resolve(ds[0]) }
+        f.default_width = d.number(d.get(q, "DW"), 1000.0).to_f32()
+        let ws = d.items(d.get(q, "W"))
+        let i: u64 = 0
+        while i + 1 < ws.len() {
+            let from = std.num.clamp(d.number(ws[i], 0.0), 0.0, 65535.0).to_u64()
+            let x = d.resolve(ws[i + 1])
+            if x.b > x.a && d.bufs[x.buf][x.a] == '[' {
+                for w in d.items(x) {
+                    f.cid.insert(from, d.number(w, 1000.0).to_f32())
+                    from += 1
+                }
+                i += 2
+            } else {
+                if i + 2 >= ws.len() { break }
+                let to = std.num.clamp(d.number(x, 0.0), 0.0, 65535.0).to_u64()
+                let w = d.number(ws[i + 2], 1000.0).to_f32()
+                while from <= to {
+                    f.cid.insert(from, w)
+                    from += 1
+                }
+                i += 3
+            }
+        }
+    }
+    if d.stream(d.get(v, "ToUnicode")) is .Some(m) {
+        f.read_map(m)
+        if !f.map.is_empty() { f.known = true }
+    }
+    f
+}
+
+priv fn push_letter(mut out: std.bytes.Bytes, u: u32) {
+    match u {
+        0xFB00 => out.push_str("ff"), 0xFB01 => out.push_str("fi"), 0xFB02 => out.push_str("fl"), 0xFB03 => out.push_str("ffi"), 0xFB04 => out.push_str("ffl")
+        0xA0 => out.push_byte(32), 0xAD => out.push_byte('-')
+        _ => { if u >= 32 { push_code(mut out, u) } }
+    }
+}
+
+priv fn Font.say(f: Font, c: u32, mut out: std.bytes.Bytes) {
+    let a: u64 = 0
+    let b = f.map.len()
+    while a < b {
+        let m = (a + b) / 2
+        let r = f.map[m]
+        if c < r.a { b = m } else if c > r.b { a = m + 1 } else {
+            if r.text { out.push_str(f.texts[r.u.to_u64()]) } else { push_letter(mut out, r.u.wrapping_add(c - r.a)) }
+            return
+        }
+    }
+    if !f.wide && c < 256 { push_letter(mut out, f.simple[c.to_u64()]) }
+}
+
+// ---------- page content ----------
+
+@derive(Copy) priv struct Matrix { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }
+
+priv const IDENTITY: Matrix = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+priv fn times(p: Matrix, q: Matrix) -> Matrix {
+    Matrix { a: p.a * q.a + p.b * q.c, b: p.a * q.b + p.b * q.d, c: p.c * q.a + p.d * q.c, d: p.c * q.b + p.d * q.d, e: p.e * q.a + p.f * q.c + q.e, f: p.e * q.b + p.f * q.d + q.f }
+}
+
+@derive(Copy) priv struct State { font: u64, size: f64, spacing: f64, word: f64, scale: f64, leading: f64, ctm: Matrix }
+
+priv struct Page { out: std.bytes.Bytes, fonts: Vec<Font>, x: f64, y: f64, size: f64, said: bool, steps: u64, max_text: u64 }
+
+priv const NO_FONT: u64 = std.u64.MAX
+
+/// Bytes of a `(literal)` or `<hex>` string.
+priv fn string_bytes(s: [u8], a: u64, b: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if a >= b { return out }
+    if s[a] == '<' {
+        let at = a
+        let _ = hex_string(s[0..b], mut at, mut out)
+        return out
+    }
+    let i = a + 1
+    while i + 1 < b {
+        let c = s[i]
+        i += 1
+        if c != '\\' {
+            out.push(c)
+            continue
+        }
+        if i + 1 >= b { break }
+        let e = s[i]
+        if e >= '0' && e <= '7' {
+            let v: u32 = 0
+            let k: u64 = 0
+            while k < 3 && i + 1 < b && s[i] >= '0' && s[i] <= '7' {
+                v = v * 8 + (s[i] - 48).to_u32()
+                i += 1
+                k += 1
+            }
+            out.push((v & 255).to_u8())
+            continue
+        }
+        i += 1
+        if e == 'n' { out.push(10) } else if e == 'r' { out.push(13) } else if e == 't' { out.push(9) } else if e == 13 { if i < b && s[i] == 10 { i += 1 } } else if e != 10 { out.push(e) }
+    }
+    out
+}
+
+/// Adds a string, deciding from its position whether a space or a new line comes first.
+priv fn Page.show(mut p: Page, g: State, mut tm: Matrix, bytes: Vec<u8>) {
+    if g.font >= p.fonts.len() || p.out.len() >= p.max_text { return }
+    let m = times(tm, g.ctm)
+    let tall = g.size.abs() * std.f64.sqrt(m.c * m.c + m.d * m.d)
+    if !(tall >= 0.1) { tall = 10.0 }
+    let known = p.fonts[g.font].known
+    if p.said && !bytes.is_empty() && known {
+        let dy = (m.f - p.y).abs()
+        let dx = m.e - p.x
+        let line = std.num.max<f64>(tall, p.size)
+        let fresh = p.out.len() == 0 || last_is(p.out, 10)
+        if dy > line * 0.45 {
+            if !fresh { p.out.push_byte(10) }
+            if dy > line * 2.1 { p.out.push_byte(10) }
+        } else if (dx > tall * 0.16 || dx < 0.0 - tall * 1.5) && !fresh && !last_is(p.out, 32) { p.out.push_str(if dx > tall * 3.0 { "   " } else { " " }) }
+    }
+    let advance: f64 = 0.0
+    let i: u64 = 0
+    let wide = p.fonts[g.font].wide
+    while i < bytes.len() {
+        let c = bytes[i].to_u32()
+        let two = wide && i + 1 < bytes.len() && !(p.fonts[g.font].has_one && p.fonts[g.font].one[c.to_u64()])
+        if two { c = c << 8 | bytes[i + 1].to_u32() }
+        i += if two { 2 } else { 1 }
+        if known { p.fonts[g.font].say(c, mut p.out) }
+        let w = if wide { p.fonts[g.font].cid.lookup(c.to_u64()) ?? p.fonts[g.font].default_width } else { p.fonts[g.font].width[(c & 255).to_u64()] }
+        advance += (w.to_f64() / 1000.0 * g.size + g.spacing + (if !two && c == 32 { g.word } else { 0.0 })) * g.scale
+    }
+    tm.e += advance * tm.a
+    tm.f += advance * tm.b
+    let z = times(tm, g.ctm)
+    if !bytes.is_empty() && known {
+        p.x = z.e
+        p.y = z.f
+        p.size = tall
+        p.said = true
+    }
+}
+
+priv fn Page.run(mut p: Page, d: Document, s: [u8], resources: Value, ctm: Matrix, depth: u64) {
+    let g = State { font: NO_FONT, size: 0.0, spacing: 0.0, word: 0.0, scale: 1.0, leading: 0.0, ctm }
+    let stack: Vec<State> = []
+    let args: Vec<Run> = []
+    let tm = IDENTITY
+    let line = IDENTITY
+    let i: u64 = 0
+    let n = s.len()
+    while p.steps > 0 {
+        p.steps -= 1
+        i = blanks(s, i, n)
+        if i >= n { break }
+        let a = i
+        let c = s[i]
+        if !is_alpha(c) && c != '\'' && c != '"' {
+            if is_digit(c) || c == '-' || c == '+' || c == '.' {
+                i += 1
+                while i < n && !is_delimiter(s[i]) { i += 1 }
+            } else { i = std.num.max<u64>(value_end(s, i, n), i + 1) }
+            if args.len() == 40 { let _ = args.remove(0) ?? Run { a: 0, b: 0 } }
+            args.push(Run { a, b: std.num.min<u64>(i, n) })
+            continue
+        }
+        i += 1
+        while i < n && !is_delimiter(s[i]) { i += 1 }
+        let o = Run { a, b: i }
+        let k = args.len()
+        // operands counted from the last one
+        let v: [f64; 6] = [0.0; 6]
+        for q in 0..std.num.min<u64>(k, 6) { v[q] = number_at(s, args[k - 1 - q].a, args[k - 1 - q].b) ?? 0.0 }
+        let six = Matrix { a: v[5], b: v[4], c: v[3], d: v[2], e: v[1], f: v[0] }
+        if is(s, o, "q") { if stack.len() < 40 { stack.push(g) } } else if is(s, o, "Q") { g = stack.pop() ?? g } else if is(s, o, "cm") { g.ctm = times(six, g.ctm) } else if is(s, o, "BT") {
+            tm = IDENTITY
+            line = IDENTITY
+        } else if is(s, o, "Tf") {
+            if k > 1 && s[args[k - 2].a] == '/' { g.font = p.font(d, d.get(d.get(resources, "Font"), std.text.from_utf8_lossy(s[args[k - 2].a + 1..args[k - 2].b]))) }
+            g.size = v[0]
+        } else if is(s, o, "Tc") { g.spacing = v[0] } else if is(s, o, "Tw") { g.word = v[0] } else if is(s, o, "Tz") { g.scale = v[0] / 100.0 } else if is(s, o, "TL") { g.leading = v[0] } else if is(s, o, "Td") || is(s, o, "TD") {
+            if s[o.a + 1] == 'D' { g.leading = 0.0 - v[0] }
+            line = times(Matrix { e: v[1], f: v[0], ..IDENTITY }, line)
+            tm = line
+        } else if is(s, o, "Tm") {
+            line = six
+            tm = six
+        } else if is(s, o, "T*") {
+            line = times(Matrix { f: 0.0 - g.leading, ..IDENTITY }, line)
+            tm = line
+        } else if is(s, o, "Tj") { if k > 0 { p.show(g, mut tm, string_bytes(s, args[k - 1].a, args[k - 1].b)) } } else if is(s, o, "'") || is(s, o, "\"") {
+            if s[o.a] == '"' {
+                g.word = v[2]
+                g.spacing = v[1]
+            }
+            line = times(Matrix { f: 0.0 - g.leading, ..IDENTITY }, line)
+            tm = line
+            if k > 0 { p.show(g, mut tm, string_bytes(s, args[k - 1].a, args[k - 1].b)) }
+        } else if is(s, o, "TJ") {
+            if k > 0 && s[args[k - 1].a] == '[' {
+                let j = args[k - 1].a + 1
+                let e = args[k - 1].b
+                while true {
+                    j = blanks(s, j, e)
+                    if j >= e || s[j] == ']' { break }
+                    let b = if s[j] == '(' || s[j] == '<' { value_end(s, j, e) } else {
+                        let q = j + 1
+                        while q < e && !is_delimiter(s[q]) { q += 1 }
+                        q
+                    }
+                    if s[j] == '(' || s[j] == '<' { p.show(g, mut tm, string_bytes(s, j, b)) } else {
+                        let w = 0.0 - (number_at(s, j, b) ?? 0.0) / 1000.0 * g.size * g.scale
+                        tm.e += w * tm.a
+                        tm.f += w * tm.b
+                    }
+                    j = std.num.max<u64>(b, j + 1)
+                }
+            }
+        } else if is(s, o, "Do") {
+            if k > 0 && depth < 5 && s[args[k - 1].a] == '/' {
+                let x = d.get(d.get(resources, "XObject"), std.text.from_utf8_lossy(s[args[k - 1].a + 1..args[k - 1].b]))
+                if d.is(d.get(x, "Subtype"), "/Form") && d.stream(x) is .Some(inner) {
+                    let r = d.get(x, "Resources")
+                    let ms = d.items(d.get(x, "Matrix"))
+                    let m = if ms.len() == 6 { Matrix { a: d.number(ms[0], 1.0), b: d.number(ms[1], 0.0), c: d.number(ms[2], 0.0), d: d.number(ms[3], 1.0), e: d.number(ms[4], 0.0), f: d.number(ms[5], 0.0) } } else { IDENTITY }
+                    p.run(d, inner, if r.b > r.a { r } else { resources }, times(m, g.ctm), depth + 1)
+                }
+            }
+        } else if is(s, o, "BI") {
+            // an inline picture: jump to its end
+            while i + 3 < n && !(s[i] <= 32 && s[i + 1] == 'E' && s[i + 2] == 'I' && s[i + 3] <= 32) { i += 1 }
+            i = std.num.min<u64>(i + 3, n)
+        }
+        args.clear()
+    }
+}
+
+priv fn Page.font(mut p: Page, d: Document, v: Value) -> u64 {
+    if v.b <= v.a { return NO_FONT }
+    for i in 0..p.fonts.len() { if p.fonts[i].at.buf == v.buf && p.fonts[i].at.a == v.a { return i } }
+    if p.fonts.len() >= 200 { return NO_FONT }
+    p.fonts.push(load_font(d, v))
+    p.fonts.len() - 1
+}
+
+/// Pages under `v`, in reading order, with the resources each one inherits.
+priv fn collect(d: Document, v: Value, inherited: Value, depth: u64, mut left: u64, mut out: Vec<(Value, Value)>) {
+    if v.b <= v.a || depth > 40 || left == 0 { return }
+    left -= 1
+    let own = d.get(v, "Resources")
+    let r = if own.b > own.a { own } else { inherited }
+    let kids = d.get(v, "Kids")
+    if kids.b <= kids.a {
+        out.push((v, r))
+        return
+    }
+    for k in d.items(kids) { collect(d, d.resolve(k), r, depth + 1, mut left, mut out) }
+}
+
+/// Text of a PDF, page by page, with lines and spaces rebuilt from where each piece is drawn.
+///
+/// Scanned pages hold pictures, not text: a document made only of them fails with `Empty`.
+pub fn pdf(data: [u8], limits: Limits) -> str fails { Error } {
+    let head = std.bytes.find(data, 0, std.num.min<u64>(data.len(), 2048), std.bytes.of_str("%PDF-"))
+    if head >= std.num.min<u64>(data.len(), 2048) { fail Error.Malformed }
+    let d = scan(data, limits.max_part)
+    if d.locked { fail Error.Encrypted }
+    let pages: Vec<(Value, Value)> = []
+    let left: u64 = 20_000
+    collect(d, d.get(d.resolve(d.root), "Pages"), NOTHING, 0, mut left, mut pages)
+    if pages.is_empty() { for n in d.numbers {
+        let v = d.objects.lookup(n) ?? NOTHING
+        if d.is(d.raw(v, "Type"), "/Page") { pages.push((v, d.get(v, "Resources"))) }
+    } }
+    let p = Page { out: std.bytes.Bytes.new(), fonts: [], x: 0.0, y: 0.0, size: 0.0, said: false, steps: 0, max_text: limits.max_text }
+    let any = false
+    let k: u64 = 0
+    for g in pages {
+        if k >= limits.max_pages || p.out.len() >= limits.max_text { break }
+        k += 1
+        p.out.push_str("${if k > 1 { "\n\n" } else { "" }}--- Page $k ---\n")
+        let start = p.out.len()
+        p.said = false
+        p.steps = 3_000_000
+        let c = d.get(g.0, "Contents")
+        let whole: Vec<u8> = []
+        let parts: Vec<Value> = d.items(c)
+        if parts.is_empty() { parts.push(c) }
+        for x in parts { if whole.len() < limits.max_part && d.stream(d.resolve(x)) is .Some(b) {
+            whole.append_copy(b)
+            whole.push(10)
+        } }
+        p.run(d, whole, g.1, IDENTITY, 0)
+        let e = p.out.len()
+        while e > start && p.out.view_of()[e - 1] <= 32 { e -= 1 }
+        if e > start { any = true }
+        p.out.truncate(e)
+    }
+    if !any { fail Error.Empty }
+    if pages.len() > k { p.out.push_str("\n\n[... ${pages.len()} pages, the first $k read ...]") }
+    let Page { out, .. } = move p
+    finish(move out)?
+}

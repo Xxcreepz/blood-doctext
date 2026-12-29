@@ -1,0 +1,18 @@
+namespace doctext.tool
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() != 1 {
+            std.sys.Stdio.eprintln("usage: doctext FILE")
+            return 2
+        }
+        let data = std.sys.Fs.read(a[0])?
+        let t = try { doctext.text(data, doctext.Limits {})? } catch { e => {
+            std.sys.Stdio.eprintln("${a[0]}: $e")
+            return 1
+        } }
+        std.sys.Stdio.write_out(t)?
+        0
+    }
+}

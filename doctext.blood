@@ -1,0 +1,129 @@
+namespace doctext
+
+/// Why a document gave no text.
+@derive(Eq, Show, Copy) pub enum Error {
+    /// The bytes are not the format the call expects.
+    Malformed
+    /// A PDF whose text is encrypted.
+    Encrypted
+    /// Nothing readable: an empty document, or a scanned PDF that holds only pictures.
+    Empty
+}
+
+/// Bounds on hostile input. Every reader stops at these instead of failing.
+@derive(Copy) pub struct Limits {
+    /// Bytes of text after which a reader stops adding more.
+    pub max_text: u64 = 1_000_000
+    pub max_pages: u64 = 500
+    pub max_rows: u64 = 10_000
+    /// Bytes one compressed part may grow to.
+    pub max_part: u64 = 64_000_000
+}
+
+/// Formats [[detect]] tells apart.
+@derive(Eq, Show, Copy) pub enum Format { Pdf, Docx, Xlsx, Pptx, OpenDocument, Rtf, Html, Zip, Unknown }
+
+/// Looks at the content, never at a file name.
+pub fn detect(data: [u8]) -> Format {
+    if has_prefix(data, "%PDF-") { return .Pdf }
+    if has_prefix(data, "{\\rtf") { return .Rtf }
+    if has_prefix(data, "PK") {
+        let a = try { zip.Archive.from_bytes(data)? } catch { _ => return .Unknown }
+        if a.find("word/document.xml") is .Some(_) { return .Docx }
+        if a.find("xl/workbook.xml") is .Some(_) { return .Xlsx }
+        if a.find("ppt/presentation.xml") is .Some(_) || a.find("ppt/slides/slide1.xml") is .Some(_) { return .Pptx }
+        if a.find("content.xml") is .Some(_) { return .OpenDocument }
+        return .Zip
+    }
+    let i: u64 = 0
+    while i < data.len() && i < 1024 && (data[i] <= 32 || data[i] >= 128) { i += 1 }
+    for p in ["<!doctype html", "<html", "<head", "<body"] { if same_ignoring_case(data, i, p) { return .Html } }
+    .Unknown
+}
+
+/// Text of any format [[detect]] knows.
+pub fn text(data: [u8], limits: Limits) -> str fails { Error } {
+    match detect(data) {
+        .Pdf => pdf(data, limits)?
+        .Docx => docx(data, limits)?
+        .Xlsx => xlsx(data, limits)?
+        .Pptx => pptx(data, limits)?
+        .OpenDocument => open_document(data, limits)?
+        .Rtf => rtf(data, limits)?
+        .Html => html(data, limits)?
+        _ => fail Error.Malformed
+    }
+}
+
+// ---------- shared helpers ----------
+
+fn has_prefix(d: [u8], p: str) -> bool { same_at(d, 0, d.len(), p) }
+
+/// Whether `d[at..end]` starts with `p`.
+@inline
+fn same_at(d: [u8], at: u64, end: u64, p: str) -> bool {
+    if at + p.len() > end || end > d.len() { return false }
+    for i in 0..p.len() { if d[at + i] != p.byte(i) { return false } }
+    true
+}
+
+fn same_ignoring_case(d: [u8], at: u64, p: str) -> bool {
+    if at + p.len() > d.len() { return false }
+    for i in 0..p.len() { if lower(d[at + i]) != p.byte(i) { return false } }
+    true
+}
+
+@inline
+fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+@inline
+fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+@inline
+fn is_alpha(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+fn hex_value(c: u8) -> Option<u32> {
+    if c >= 48 && c <= 57 { .Some((c - 48).to_u32()) } else if c >= 97 && c <= 102 { .Some((c - 87).to_u32()) } else if c >= 65 && c <= 70 { .Some((c - 55).to_u32()) } else { .None }
+}
+
+/// Appends a code point; surrogates, NUL and out-of-range values are dropped.
+fn push_code(mut out: std.bytes.Bytes, c: u32) {
+    if c == 0 || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) { return }
+    if c < 0x80 { out.push_byte(c.to_u8()) } else if c < 0x800 {
+        out.push_byte((0xC0 | c >> 6).to_u8())
+        out.push_byte((0x80 | c & 63).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | c >> 12).to_u8())
+        out.push_byte((0x80 | c >> 6 & 63).to_u8())
+        out.push_byte((0x80 | c & 63).to_u8())
+    } else {
+        out.push_byte((0xF0 | c >> 18).to_u8())
+        out.push_byte((0x80 | c >> 12 & 63).to_u8())
+        out.push_byte((0x80 | c >> 6 & 63).to_u8())
+        out.push_byte((0x80 | c & 63).to_u8())
+    }
+}
+
+/// The character a Windows-1252 byte stands for; `None` for NUL and the five codes it leaves undefined.
+pub fn windows_1252(c: u8) -> Option<std.text.Char> {
+    let u = cp1252(c)
+    if u == 0 { .None } else { .Some(std.text.Char(u)) }
+}
+
+/// Windows-1252 to Unicode; its five holes give 0.
+fn cp1252(c: u8) -> u32 {
+    let t: [u32; 32] = [0x20AC, 0, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0, 0x17D, 0, 0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0, 0x17E, 0x178]
+    if c >= 128 && c < 160 { t[(c - 128).to_u64()] } else { c.to_u32() }
+}
+
+/// Text without the blank tail, or `Empty` when nothing but blanks is left.
+fn finish(move out: std.bytes.Bytes) -> str fails { Error } {
+    let v = out.into_vec()
+    let n = v.len()
+    while n > 0 && v[n - 1] <= 32 { n -= 1 }
+    v.truncate(n)
+    if v.is_empty() { fail Error.Empty }
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+fn last_is(out: std.bytes.Bytes, c: u8) -> bool { out.len() > 0 && out.view_of()[out.len() - 1] == c }

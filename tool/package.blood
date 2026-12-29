@@ -1,0 +1,2 @@
+/// Prints the text of a document: `doctext FILE`.
+Package { name: "doctext.tool", entry: "doctext.tool.main", deps: [Dep { name: "doctext" }] }

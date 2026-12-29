@@ -1,0 +1,90 @@
+namespace doctext
+
+/// A small PDF with one compressed page: two lines, a kerned word, an octal escape and a ToUnicode font.
+priv fn sample_pdf() -> Vec<u8> {
+    let page = "BT /F1 12 Tf 72 700 Td (Hello) Tj ( world) Tj 0 -16 Td [(Ker) 20 (ned) -400 (gap)] TJ 0 -40 Td (caf\\351) Tj /F2 12 Tf 0 -16 Td <0001000200030002> Tj ET"
+    let map = "1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0001> <00D1> <0003> <00660066> endbfchar 1 beginbfrange <0002> <0002> <0061> endbfrange"
+    let z = std.compress.deflate.deflate_zlib(std.bytes.of_str(page))
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1/Resources<</Font<</F1 5 0 R/F2 6 0 R>>>>>> endobj\n3 0 obj <</Type/Page/Parent 2 0 R/Contents 4 0 R>> endobj\n4 0 obj <</Length ${z.len()}/Filter/FlateDecode>> stream\n")
+    out.push_bytes(z)
+    out.push_str("\nendstream endobj\n5 0 obj <</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>> endobj\n6 0 obj <</Type/Font/Subtype/Type0/ToUnicode 7 0 R>> endobj\n7 0 obj <</Length ${map.len()}>> stream\n$map\nendstream endobj\ntrailer <</Root 1 0 R>>\n")
+    out.into_vec()
+}
+
+priv fn packed(parts: [(str, str)]) -> Vec<u8> {
+    let a = zip.Archive.new()
+    for p in parts { a.put(p.0, std.bytes.of_str(p.1), .Deflated) ?? () }
+    a.to_bytes()
+}
+
+priv fn sample_xlsx() -> Vec<u8> {
+    packed([
+        ("xl/workbook.xml", "<workbook><sheets><sheet name=\"Sales &amp; more\" r:id=\"rId1\"/></sheets></workbook>")
+        ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>")
+        ("xl/sharedStrings.xml", "<sst><si><t>Month</t></si><si><r><t>To</t></r><r><t>tal</t></r></si></sst>")
+        ("xl/worksheets/sheet1.xml", "<worksheet><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row><row r=\"2\"><c r=\"C2\" t=\"inlineStr\"><is><t>far</t></is></c></row></worksheet>")
+    ])
+}
+
+priv fn sample_docx() -> Vec<u8> { packed([("word/document.xml", "<w:document><w:p><w:r><w:t>One</w:t><w:tab/><w:t>two &#241; &lt;3</w:t></w:r></w:p><w:p><w:t>Three</w:t></w:p></w:document>")]) }
+
+test "a PDF keeps its lines, words, escapes and mapped letters" {
+    let t = text(sample_pdf(), Limits {}) ?? "failed"
+    assert t == "--- Page 1 ---\nHello world\nKerned gap\n\ncafé\nÑaffa"
+}
+
+test "office files" {
+    assert (text(sample_docx(), Limits {}) ?? "failed") == "One\ttwo ñ <3\nThree"
+    assert (text(sample_xlsx(), Limits {}) ?? "failed") == "=== Sales & more ===\nMonth | Total\n |  | far"
+    let p = packed([("ppt/slides/slide10.xml", "<a:p><a:t>last</a:t></a:p>"), ("ppt/slides/slide1.xml", "<a:p><a:t>first</a:t></a:p>")])
+    assert (text(p, Limits {}) ?? "failed") == "--- Slide 1 ---\nfirst\n\n\n--- Slide 2 ---\nlast"
+    let o = packed([("content.xml", "<text:h>Title</text:h><text:p>a<text:tab/>b<text:span>c</text:span></text:p>")])
+    assert (text(o, Limits {}) ?? "failed") == "Title\na\tbc"
+}
+
+test "HTML drops scripts and RTF decodes its escapes" {
+    let h = "<html><head><style>p{}</style><title>T</title></head><body><p>One &amp; two</p><script>if(a<b){}</script><div>caf&eacute;  <b>bold</b></div></body></html>"
+    assert (text(std.bytes.of_str(h), Limits {}) ?? "failed") == "T\nOne & two\ncafé bold"
+    let r = "{\\rtf1{\\fonttbl{\\f0 Arial;}}{\\*\\gen x;}caf\\'e9\\par \\u8364?\\tab\\{ok\\}}"
+    assert (text(std.bytes.of_str(r), Limits {}) ?? "failed") == "café\n€\t{ok}"
+}
+
+test "what cannot be read says why" {
+    let why = fn_error(std.bytes.of_str("%PDF-1.4\n1 0 obj <</Type/Catalog>> endobj trailer <</Root 1 0 R/Encrypt 9 0 R>>"))
+    assert why == .Some(Error.Encrypted)
+    assert fn_error(std.bytes.of_str("%PDF-1.4\n")) == .Some(Error.Empty)
+    assert fn_error(std.bytes.of_str("just text")) == .Some(Error.Malformed)
+    assert detect(sample_xlsx()) == .Xlsx && detect(sample_docx()) == .Docx && detect(sample_pdf()) == .Pdf && detect(packed([("a.txt", "x")])) == .Zip
+}
+
+priv fn fn_error(d: [u8]) -> Option<Error> { try { let _ = text(d, Limits {})? } catch { e => return .Some(e) }
+    .None }
+
+/// Damages a copy of `d` in a few places.
+fn damage(d: Vec<u8>, mut r: std.rand.Rng) -> Vec<u8> {
+    let v = d.clone()
+    let bits = ["<<", ">>", "[", "]", "(", "9999999999", " R", "stream", "/Kids", "-1", "<", "&#x", "endobj", "1 0 R"]
+    for _i in 0..1 + r.below(12) {
+        if v.is_empty() { return v }
+        let at = r.below(v.len())
+        match r.below(5) {
+            0 => v[at] = r.below(256).to_u8()
+            1 => v.truncate(at)
+            2 => { for _k in 0..std.num.min<u64>(r.below(30), v.len() - at) { let _ = v.remove(at) ?? 0 } }
+            _ => { let b = std.bytes.of_str(bits[r.below(bits.len())])
+                for k in 0..b.len() { if at + k < v.len() { v[at + k] = b[k] } } }
+        }
+    }
+    v
+}
+
+test "damaged files never trap" {
+    let r = std.rand.seeded(7)
+    let docs: Vec<Vec<u8>> = [sample_pdf(), sample_docx(), sample_xlsx(), std.bytes.of_str("{\\rtf1 a\\u-10179?\\u-8704?\\'zz{\\*\\x}}"), std.bytes.of_str("<html><p a='1' b=\"2\">x&amp;&#0;&#x110000;<![CDATA[y]]><!-- z --></html>")]
+    for i in 0..4000u64 {
+        let d = damage(docs[i % docs.len()], mut r)
+        let l = Limits { max_text: 20_000, max_pages: 5 }
+        assert (text(d, l) ?? "").len() < 200_000 && (pdf(d, l) ?? "").len() < 200_000 && (html(d, l) ?? "").len() < 200_000
+    }
+}

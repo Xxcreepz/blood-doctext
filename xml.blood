@@ -1,0 +1,137 @@
+namespace doctext
+
+/// A run of the source: `src[a..b]`.
+@derive(Copy) struct Run { a: u64, b: u64 }
+
+@derive(Copy) enum Tag { Open { name: Run, attrs: Run, empty: bool }, Close { name: Run }, End }
+
+/// Pull reader over XML or HTML bytes. It never fails, resolves no external entity and expands only
+/// character references, so it is safe on hostile input.
+struct Tags { at: u64 }
+
+/// Next tag. `text` receives the decoded text since the previous one.
+fn Tags.next(mut t: Tags, src: [u8], mut text: std.bytes.Bytes) -> Tag {
+    text.clear()
+    let n = src.len()
+    while t.at < n {
+        let c = src[t.at]
+        if c == '&' {
+            t.at = entity(src, t.at, mut text)
+            continue
+        }
+        if c != '<' {
+            let e = src.find_byte(t.at, n, '<')
+            let amp = src.find_byte(t.at, e, '&')
+            text.push_bytes(src[t.at..amp])
+            t.at = amp
+            continue
+        }
+        if same_at(src, t.at, n, "<![CDATA[") {
+            let e = std.bytes.find(src, t.at + 9, n, std.bytes.of_str("]]>"))
+            text.push_bytes(src[t.at + 9..e])
+            t.at = std.num.min<u64>(e + 3, n)
+            continue
+        }
+        if same_at(src, t.at, n, "<!--") {
+            t.at = std.num.min<u64>(std.bytes.find(src, t.at + 4, n, std.bytes.of_str("-->")) + 3, n)
+            continue
+        }
+        let e = tag_end(src, t.at + 1)
+        if e >= n {
+            t.at = n
+            return .End
+        }
+        let a = t.at + 1
+        t.at = e + 1
+        if a < e && (src[a] == '?' || src[a] == '!') { continue }
+        let close = a < e && src[a] == '/'
+        if close { a += 1 }
+        let b = a
+        while b < e && src[b] > 32 && src[b] != '/' { b += 1 }
+        let name = Run { a, b }
+        if close { return .Close { name } }
+        return .Open { name, attrs: Run { a: b, b: e }, empty: e > b && src[e - 1] == '/' }
+    }
+    .End
+}
+
+/// Position of the `>` that ends a tag; quotes may hold others.
+fn tag_end(src: [u8], from: u64) -> u64 {
+    let i = from
+    let q: u8 = 0
+    while i < src.len() {
+        let c = src[i]
+        if q != 0 { if c == q { q = 0 } } else if c == '"' || c == '\'' { q = c } else if c == '>' { return i }
+        i += 1
+    }
+    i
+}
+
+/// Decodes the reference at `at` (an `&`) and returns the position after it.
+fn entity(src: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let e = at + 1
+    while e < src.len() && e - at < 12 && src[e] != ';' { e += 1 }
+    if e >= src.len() || src[e] != ';' || e == at + 1 {
+        out.push_byte('&')
+        return at + 1
+    }
+    let b = src[at + 1..e]
+    if b[0] == '#' {
+        let v: u32 = 0
+        let hex = b.len() > 1 && (b[1] == 'x' || b[1] == 'X')
+        for i in (if hex { 2u64 } else { 1u64 })..b.len() {
+            let .Some(d) = hex_value(b[i]) else { break }
+            if v < 0x110000 { v = v * (if hex { 16 } else { 10 }) + d }
+        }
+        push_code(mut out, v)
+        return e + 1
+    }
+    let c = named(std.text.from_utf8_lossy(b))
+    if c != 0 { push_code(mut out, c) }
+    e + 1
+}
+
+fn named(n: str) -> u32 {
+    match n {
+        "amp" => 38, "lt" => 60, "gt" => 62, "quot" => 34, "apos" => 39, "nbsp" => 32, "iexcl" => 161, "cent" => 162, "pound" => 163, "copy" => 169, "ordf" => 170, "laquo" => 171, "reg" => 174, "deg" => 176, "middot" => 183, "ordm" => 186, "raquo" => 187, "iquest" => 191,
+        "Agrave" => 192, "Aacute" => 193, "Acirc" => 194, "Atilde" => 195, "Auml" => 196, "Aring" => 197, "AElig" => 198, "Ccedil" => 199, "Egrave" => 200, "Eacute" => 201, "Ecirc" => 202, "Euml" => 203, "Iacute" => 205, "Ntilde" => 209, "Oacute" => 211, "Otilde" => 213, "Ouml" => 214, "Oslash" => 216, "Uacute" => 218, "Uuml" => 220, "szlig" => 223,
+        "agrave" => 224, "aacute" => 225, "acirc" => 226, "atilde" => 227, "auml" => 228, "aring" => 229, "aelig" => 230, "ccedil" => 231, "egrave" => 232, "eacute" => 233, "ecirc" => 234, "euml" => 235, "igrave" => 236, "iacute" => 237, "icirc" => 238, "iuml" => 239, "ntilde" => 241, "ograve" => 242, "oacute" => 243, "ocirc" => 244, "otilde" => 245, "ouml" => 246, "oslash" => 248, "ugrave" => 249, "uacute" => 250, "ucirc" => 251, "uuml" => 252,
+        "ndash" => 8211, "mdash" => 8212, "lsquo" => 8216, "rsquo" => 8217, "sbquo" => 8218, "ldquo" => 8220, "rdquo" => 8221, "bdquo" => 8222, "bull" => 8226, "hellip" => 8230, "euro" => 8364, "trade" => 8482, "times" => 215, "rarr" => 8594, _ => 0,
+    }
+}
+
+@inline
+fn is(src: [u8], r: Run, name: str) -> bool { r.b - r.a == name.len() && same_at(src, r.a, r.b, name) }
+
+/// Decoded value of an attribute.
+fn attribute(src: [u8], r: Run, name: str) -> Option<str> {
+    let i = r.a
+    while i < r.b {
+        while i < r.b && (src[i] <= 32 || src[i] == '/') { i += 1 }
+        let a = i
+        while i < r.b && src[i] != '=' && src[i] > 32 { i += 1 }
+        let key = Run { a, b: i }
+        while i < r.b && src[i] <= 32 { i += 1 }
+        if i >= r.b || src[i] != '=' {
+            if i == a { i += 1 }
+            continue
+        }
+        i += 1
+        while i < r.b && src[i] <= 32 { i += 1 }
+        if i >= r.b || (src[i] != '"' && src[i] != '\'') { continue }
+        let e = src.find_byte(i + 1, r.b, src[i])
+        if is(src, key, name) {
+            let out = std.bytes.Bytes.new()
+            let j = i + 1
+            while j < e {
+                if src[j] == '&' { j = std.num.min<u64>(entity(src[0..e], j, mut out), e) } else {
+                    out.push_byte(src[j])
+                    j += 1
+                }
+            }
+            return .Some(std.text.from_utf8_lossy(out.view_of()))
+        }
+        i = e + 1
+    }
+    .None
+}
